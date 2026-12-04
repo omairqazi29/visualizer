@@ -39,7 +39,10 @@ def test_parse_val_handles_float_strings():
 
 
 def test_parse_val_handles_markers():
-    assert _parse_val("D") == 1        # suppressed cells count as at least one
+    # "D" is disclosure suppression, not a count and not a zero.
+    assert _parse_val("D") is None
+    assert _parse_val(" d ") is None
+    assert _parse_val("n/a") is None
     assert _parse_val("-") == 0
     assert _parse_val("") == 0
     assert _parse_val("0.0") == 0

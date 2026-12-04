@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from .base import BaseParser
 import pandas as pd
 
@@ -35,24 +37,262 @@ _CATEGORY_FILTERS = {
 }
 
 
-def _parse_val(v) -> int:
-    """Parse inventory cell value, handling D/dash/nan.
+# USCIS table key on every EB I-485 inventory workbook:
+#   "D  Disclosure standards not met."
+#   "-  Represents zero or rounds to 0.0."
+# "D" (and the same disclosure tokens other USCIS workbooks use) is suppressed,
+# not a count. "-" is a published zero. Matching is case- and whitespace-insensitive
+# and applies to the whole cell, so the legend sentence is not itself a marker.
+SUPPRESSED_MARKERS = frozenset({
+    "D",
+    "D.",
+    "*",
+    "NA",
+    "N/A",
+    "N.A.",
+    "SUPPRESSED",
+})
 
-    Counts must be parsed via float() before int(). USCIS changed cell storage
+# Dash is a published zero in these workbooks, including unicode dash variants.
+_ZERO_TOKENS = frozenset({"", "-", "–", "—"})
+
+# Sheet name -> country, used only when the chargeability cell is blank.
+_SHEET_COUNTRY = {
+    "India (EB1 EW3 EB4 CRW EB5)": "India",
+    "India (EB2 EB3)": "India",
+    "China": "China",
+    "Rest of the World": "Rest of the World",
+    "Mexico": "Mexico",
+    "Philippines": "Philippines",
+}
+
+# path -> {cell key: published int}. Suppressed and blank cells are absent.
+_PUBLISHED_CACHE: dict[str, dict[tuple, int]] = {}
+
+
+def _norm(v) -> str:
+    if v is None:
+        return ""
+    try:
+        if pd.isna(v):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    return " ".join(str(v).split())
+
+
+def _marker_token(v) -> str:
+    """Whole-cell suppression token, or "" when the cell is not a marker."""
+    if v is None or isinstance(v, (bool, int, float)):
+        return ""
+    try:
+        if pd.isna(v):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    if not isinstance(v, str):
+        try:
+            float(v)
+            return ""
+        except (TypeError, ValueError):
+            pass
+    token = "".join(str(v).strip().upper().split())
+    if token in SUPPRESSED_MARKERS:
+        return token
+    return ""
+
+
+def is_suppressed_marker(v) -> bool:
+    """True when a count cell is disclosure-suppressed rather than a number.
+
+    USCIS writes ``D`` when disclosure standards are not met. The same check
+    accepts the other whole-cell tokens in ``SUPPRESSED_MARKERS`` (``NA``,
+    ``N/A``, ``*``, …) so a later file cannot be silently zeroed. Blank and
+    ``-`` are not suppressed: the table key defines ``-`` as zero.
+    """
+    return _marker_token(v) != ""
+
+
+def _parse_val(v) -> int | None:
+    """Parse a published inventory count.
+
+    Returns an int for a published cell. ``-`` and blank are 0 (USCIS table
+    key: "- Represents zero or rounds to 0.0."). Returns None for a suppression
+    marker — callers must flag that cell and impute it, never coerce it to 0.
+
+    Counts are parsed via float() before int(). USCIS changed cell storage
     with the February 2026 release: counts that were text ("1802") are now
     numeric, so pandas surfaces them as "1802.0". int("1802.0") raises, and
     swallowing that exception silently zeroed every such cell, which collapsed
     the India EB2/EB3 totals by ~98%.
     """
-    if pd.isna(v) or str(v).strip() in ["-", ""]:
+    if is_suppressed_marker(v):
+        return None
+    if v is None:
         return 0
-    s = str(v).strip().upper()
-    if s == "D":
-        return 1
     try:
-        return int(round(float(str(v).replace(",", ""))))
+        if pd.isna(v):
+            return 0
+    except (TypeError, ValueError):
+        pass
+    if isinstance(v, str):
+        s = v.strip()
+        if s in _ZERO_TOKENS:
+            return 0
+        v = s.replace(",", "")
+    try:
+        return int(round(float(v)))
     except (ValueError, TypeError):
         return 0
+
+
+def _published_number(v) -> int | None:
+    """Published count to carry forward, or None if this cell is not one.
+
+    A numeric 0 and a dash are published zeros. A blank is not published, so
+    an earlier blank does not block a still-earlier real count. A suppression
+    marker is not published.
+    """
+    if is_suppressed_marker(v):
+        return None
+    if v is None:
+        return None
+    try:
+        if pd.isna(v):
+            return None
+    except (TypeError, ValueError):
+        pass
+    if isinstance(v, str) and v.strip() in _ZERO_TOKENS:
+        if v.strip() == "":
+            return None
+        return 0
+    parsed = _parse_val(v)
+    if parsed is None:
+        return None
+    # _parse_val maps leftover unparseable strings to 0. Those are not a
+    # published count (the legend text lives in early columns, but keep the
+    # year-column index limited to real numbers and explicit zeros).
+    if isinstance(v, str):
+        token = v.strip().replace(",", "")
+        if token in _ZERO_TOKENS:
+            return 0
+        try:
+            float(token)
+        except (ValueError, TypeError):
+            return None
+    return parsed
+
+
+def _cell_key(sheet, country, category, status, month, year_col) -> tuple:
+    return (
+        _norm(sheet),
+        _norm(country),
+        _norm(category),
+        _norm(status),
+        _norm(month),
+        _norm(year_col),
+    )
+
+
+def _find_named_col(df: pd.DataFrame, pred) -> str | None:
+    for c in df.columns:
+        if pred(str(c).lower()):
+            return c
+    return None
+
+
+def _analyze_sheet(df: pd.DataFrame, sheet: str):
+    """Split one inventory sheet into published cells and suppressed cells.
+
+    Returns ``(published, suppressed, base)`` where:
+
+    - ``published`` maps the cell key to the published int (0 and dash included)
+    - ``suppressed`` is a list of row records with no imputation yet
+    - ``base`` maps ``(row_index, column)`` to the int a sum should use before
+      imputation (0 for blank). Suppressed cells are absent from ``base``.
+    """
+    work = df.copy()
+    country_col = _find_named_col(
+        work, lambda n: "country" in n or "chargeability" in n
+    )
+    pref_col = _find_named_col(
+        work, lambda n: "preference" in n or ("category" in n and "priority" not in n)
+    )
+    status_col = _find_named_col(work, lambda n: "visa" in n and "status" in n)
+    month_col = _find_named_col(work, lambda n: "month" in n)
+    year_cols = [
+        c for c in work.columns
+        if "Priority Date Year" in str(c) or "Prior Years" in str(c)
+    ]
+
+    # Chargeability and category are often filled only on the first row of a block.
+    for col in (country_col, pref_col, status_col):
+        if col is not None:
+            work[col] = work[col].ffill()
+
+    published: dict[tuple, int] = {}
+    suppressed: list[dict] = []
+    base: dict[tuple, int] = {}
+    fallback_country = _SHEET_COUNTRY.get(str(sheet), "")
+
+    for idx, row in work.iterrows():
+        country = _norm(row[country_col]) if country_col is not None else ""
+        if not country:
+            country = fallback_country
+        category = _norm(row[pref_col]) if pref_col is not None else ""
+        status = _norm(row[status_col]) if status_col is not None else ""
+        month = _norm(row[month_col]) if month_col is not None else ""
+        for col in year_cols:
+            raw = row[col]
+            key = _cell_key(sheet, country, category, status, month, col)
+            token = _marker_token(raw)
+            if token:
+                suppressed.append({
+                    "sheet": str(sheet),
+                    "row_index": idx,
+                    "column": col,
+                    "country": country,
+                    "category": category,
+                    "visa_status": status,
+                    "pd_month": month,
+                    "pd_year": str(col),
+                    "marker": token,
+                    "_key": key,
+                })
+                continue
+            number = _published_number(raw)
+            if number is None:
+                parsed = _parse_val(raw)
+                base[(idx, col)] = 0 if parsed is None else parsed
+            else:
+                published[key] = number
+                base[(idx, col)] = number
+    return published, suppressed, base
+
+
+def _published_index(path) -> dict[tuple, int]:
+    """Published year-column cells in one inventory workbook, cached by path."""
+    key = str(Path(path).resolve())
+    cached = _PUBLISHED_CACHE.get(key)
+    if cached is not None:
+        return cached
+    published: dict[tuple, int] = {}
+    try:
+        xl = pd.ExcelFile(path)
+    except Exception:
+        _PUBLISHED_CACHE[key] = published
+        return published
+    for sheet in xl.sheet_names:
+        if str(sheet).lower().startswith("how to"):
+            continue
+        try:
+            df = xl.parse(sheet, header=3)
+        except Exception:
+            continue
+        pub, _suppressed, _base = _analyze_sheet(df, sheet)
+        published.update(pub)
+    _PUBLISHED_CACHE[key] = published
+    return published
 
 
 class InventoryParser(BaseParser):
@@ -63,6 +303,28 @@ class InventoryParser(BaseParser):
     Use InventoryParser("explicit/path.xlsx") for tests / pinned data.
     Use InventoryParser.latest(data_dir=...) for runtime / drop-in new data files
     (auto-selects newest by parsed date or mtime under the supplied data_dir).
+
+    Disclosure suppression
+    ----------------------
+    USCIS writes ``D`` ("Disclosure standards not met") in a count cell instead
+    of a number. Those cells are flagged on ``suppressed_cells()`` — country,
+    category, visa status, priority-date month, and the ``Priority Date Year``
+    column — and are not coerced to 0 or 1.
+
+    Totals the predict uses (queue, backlogs, cumulative demand) impute each
+    flagged cell by carrying forward the last *published* value of the same
+    cell from the most recent earlier ``eb_inventory_*.xlsx`` in the same
+    directory. A published 0 or ``-`` counts; a blank or another ``D`` does
+    not, so the search keeps walking backward. When no earlier file publishes
+    the cell, it stays missing (adds nothing to the total) and
+    ``missing`` is set on the report.
+
+    Column labels
+    -------------
+    ``header=3`` is Excel row 4, the source header row. ``Priority Date Year -
+    YYYY`` is read from that row verbatim. On the FY2026 workbooks column M is
+    ``Priority Date Year - 2024`` and column N is ``Priority Date Year - 2025``;
+    the labels are not shifted by one year.
     """
 
     # Cache loaded sheets to avoid re-reading the same Excel file
@@ -172,6 +434,107 @@ class InventoryParser(BaseParser):
             )
         return self._sheet_cache[cache_key]
 
+    def _earlier_inventory_files(self) -> list[Path]:
+        """Inventory workbooks in the same directory dated strictly before this one."""
+        current = Path(self.file_path).resolve()
+        cur = date_from_filename(current)
+        if cur is None:
+            return []
+        earlier = []
+        for path in get_inventory_paths(str(current.parent)):
+            if path.resolve() == current:
+                continue
+            dated = date_from_filename(path)
+            if dated is not None and dated < cur:
+                earlier.append(path)
+        earlier.sort(key=lambda p: date_from_filename(p) or (0, 0), reverse=True)
+        return earlier
+
+    def _ensure_resolved(self) -> None:
+        """Flag every suppressed year-cell and resolve the int each sum should use.
+
+        Imputation walks earlier inventory files, most recent first, and takes
+        the first published number for the same sheet / country / category /
+        visa status / PD month / PD year column. See the class docstring.
+        """
+        if getattr(self, "_resolved_ready", False):
+            return
+
+        resolved: dict[tuple, int] = {}
+        report: list[dict] = []
+        published: dict[tuple, int] = {}
+
+        try:
+            sheet_names = pd.ExcelFile(self.file_path).sheet_names
+        except Exception:
+            sheet_names = []
+
+        for sheet in sheet_names:
+            if str(sheet).lower().startswith("how to"):
+                continue
+            try:
+                df = self._load_sheet(sheet)
+            except Exception:
+                continue
+            pub, suppressed, base = _analyze_sheet(df, sheet)
+            published.update(pub)
+            for (idx, col), value in base.items():
+                resolved[(str(sheet), idx, col)] = value
+            report.extend(suppressed)
+
+        _PUBLISHED_CACHE[str(Path(self.file_path).resolve())] = published
+
+        for rec in report:
+            imputed: int | None = None
+            imputed_from: str | None = None
+            for prior in self._earlier_inventory_files():
+                prior_pub = _published_index(prior)
+                if rec["_key"] in prior_pub:
+                    imputed = prior_pub[rec["_key"]]
+                    imputed_from = Path(prior).name
+                    break
+            rec["imputed_value"] = imputed
+            rec["imputed_from"] = imputed_from
+            rec["missing"] = imputed is None
+            resolved[(rec["sheet"], rec["row_index"], rec["column"])] = (
+                0 if imputed is None else int(imputed)
+            )
+
+        self._resolved = resolved
+        self._suppressed_report = [
+            {k: v for k, v in rec.items() if k != "_key"} for rec in report
+        ]
+        self._resolved_ready = True
+
+    def suppressed_cells(self) -> list[dict]:
+        """Every disclosure-suppressed count cell in this workbook.
+
+        Each record has ``country``, ``category``, ``visa_status``,
+        ``pd_month``, ``pd_year`` (the source ``Priority Date Year`` header),
+        ``sheet``, ``marker``, ``imputed_value`` (int, or None when no earlier
+        file publishes the cell), ``imputed_from`` (filename or None), and
+        ``missing``.
+        """
+        self._ensure_resolved()
+        return [dict(rec) for rec in self._suppressed_report]
+
+    @property
+    def suppressed_cell_count(self) -> int:
+        return len(self.suppressed_cells())
+
+    @property
+    def suppressed_unimputed_count(self) -> int:
+        return sum(1 for rec in self.suppressed_cells() if rec["missing"])
+
+    def _sum_frame_column(self, sheet_name: str, frame: pd.DataFrame, col) -> int:
+        """Sum one year column over ``frame`` using imputed values for D cells."""
+        self._ensure_resolved()
+        sheet = str(sheet_name)
+        total = 0
+        for idx in frame.index:
+            total += self._resolved.get((sheet, idx, col), 0)
+        return total
+
     def _sum_category(self, sheet_name: str, category_substr: str) -> int:
         """Sum all Priority Date Year columns for rows matching category_substr. Returns primary count (no multiplier)."""
         df = self._load_sheet(sheet_name)
@@ -181,7 +544,7 @@ class InventoryParser(BaseParser):
         year_cols = [c for c in df.columns if "Priority Date Year" in str(c) or "Prior Years" in str(c)]
         total = 0
         for col in year_cols:
-            total += int(filtered[col].apply(_parse_val).sum())
+            total += self._sum_frame_column(sheet_name, filtered, col)
         return total
 
     @staticmethod
@@ -288,7 +651,7 @@ class InventoryParser(BaseParser):
         for status, group in eb1_df.groupby(eb1_df[status_col].astype(str).str.strip()):
             total = 0
             for col in year_cols:
-                total += int(group[col].apply(_parse_val).sum())
+                total += self._sum_frame_column(_SHEET_MAP["India_EB1"], group, col)
             out[status] = total
         return out
 
@@ -323,7 +686,7 @@ class InventoryParser(BaseParser):
         valley = 0
 
         for col in year_cols:
-            col_sum = int(eb1_df[col].apply(_parse_val).sum())
+            col_sum = self._sum_frame_column(_SHEET_MAP["India_EB1"], eb1_df, col)
             total += col_sum
 
             if "Prior Years" in str(col):
@@ -437,7 +800,7 @@ class InventoryParser(BaseParser):
 
             if "Prior Years" in col_str:
                 # Prior Years always before any cutoff — include all rows
-                total += int(filtered[col].apply(_parse_val).sum())
+                total += self._sum_frame_column(sheet_name, filtered, col)
                 continue
 
             # Extract year from column header ("Priority Date Year - 2022")
@@ -448,14 +811,15 @@ class InventoryParser(BaseParser):
 
             if col_year < cutoff_year:
                 # Entire year is before cutoff — include all months
-                total += int(filtered[col].apply(_parse_val).sum())
+                total += self._sum_frame_column(sheet_name, filtered, col)
             elif col_year == cutoff_year:
                 # Only include months strictly before cutoff_month
+                self._ensure_resolved()
                 for idx, row in filtered.iterrows():
                     month_name = str(row[month_col]).strip()
                     month_num = self._MONTH_NUMBERS.get(month_name, 0)
                     if 0 < month_num < cutoff_month:
-                        total += _parse_val(row[col])
+                        total += self._resolved.get((sheet_name, idx, col), 0)
             # col_year > cutoff_year: skip entirely
 
         return total
