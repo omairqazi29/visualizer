@@ -30,15 +30,23 @@ class ValidationItem:
     ok: bool
     message: str = ""
     detail: str = ""
+    # Set for inventory files: disclosure-suppressed count cells the parser flagged.
+    suppressed_cells: Optional[int] = None
+    suppressed_unimputed: Optional[int] = None
 
     def to_dict(self) -> dict:
-        return {
+        payload = {
             "path": self.path,
             "kind": self.kind,
             "ok": self.ok,
             "message": self.message,
             "detail": self.detail,
         }
+        if self.suppressed_cells is not None:
+            payload["suppressed_cells"] = self.suppressed_cells
+        if self.suppressed_unimputed is not None:
+            payload["suppressed_unimputed"] = self.suppressed_unimputed
+        return payload
 
 
 @dataclass
@@ -108,6 +116,49 @@ def _kind_for_path(path: Path) -> str:
     return "unknown"
 
 
+def _is_d_marker(value) -> bool:
+    """Hard-coded ``D`` check used to catch a parser that stopped flagging them.
+
+    Independent of ``InventoryParser``: if the parser's marker helper is changed
+    to ignore ``D`` and the cells are coerced to 0, this still counts them.
+    """
+    if not isinstance(value, str):
+        return False
+    return "".join(value.strip().upper().split()) == "D"
+
+
+def count_inventory_suppressed_markers(path: Path) -> tuple[int, int]:
+    """Re-read an inventory workbook and count suppressed year-column cells.
+
+    Returns ``(d_cells, marker_cells)``. ``d_cells`` is the hard-coded ``D``
+    count. ``marker_cells`` uses the parser's marker set (``D`` plus similar
+    tokens) so NA / ``*`` cannot be zeroed quietly either. Header row is Excel
+    row 4, the same row the parser labels ``Priority Date Year - YYYY``.
+    """
+    import pandas as pd
+
+    from src.parsers.inventory_parser import is_suppressed_marker
+
+    d_cells = 0
+    marker_cells = 0
+    xl = pd.ExcelFile(path)
+    for sheet in xl.sheet_names:
+        if str(sheet).lower().startswith("how to"):
+            continue
+        df = xl.parse(sheet, header=3)
+        year_cols = [
+            c for c in df.columns
+            if "Priority Date Year" in str(c) or "Prior Years" in str(c)
+        ]
+        for col in year_cols:
+            for value in df[col]:
+                if _is_d_marker(value):
+                    d_cells += 1
+                if is_suppressed_marker(value):
+                    marker_cells += 1
+    return d_cells, marker_cells
+
+
 def _validate_xlsx_openable(path: Path, kind: str, label: str) -> ValidationItem:
     import pandas as pd
 
@@ -166,11 +217,43 @@ def validate_path(path: Path, *, strict_unknown: bool = False) -> ValidationItem
 
             p = InventoryParser(str(path))
             stats = p.get_india_eb1_queue()
+            flagged = p.suppressed_cells()
+            flagged_n = len(flagged)
+            flagged_d = sum(1 for rec in flagged if rec.get("marker") == "D")
+            unimputed = sum(1 for rec in flagged if rec.get("missing"))
+            raw_d, raw_markers = count_inventory_suppressed_markers(path)
+            summary = (
+                f"India EB-1 total={stats.get('total', '?')}; "
+                f"suppressed_cells={flagged_n}; unimputed={unimputed}"
+            )
+            # A D cell the parser did not list was coerced into the numeric
+            # totals (historically as 0, or as the old sentinel 1). Fail closed.
+            unflagged_d = raw_d - flagged_d
+            unflagged_markers = raw_markers - flagged_n
+            if unflagged_d > 0 or unflagged_markers > 0:
+                left = max(unflagged_d, unflagged_markers)
+                return ValidationItem(
+                    str(path),
+                    kind,
+                    False,
+                    (
+                        f"InventoryParser left {left} suppressed cell(s) "
+                        f"unflagged/silently zeroed "
+                        f"(raw_D={raw_d}, flagged_D={flagged_d}, "
+                        f"raw_markers={raw_markers}, flagged={flagged_n})"
+                    ),
+                    detail=summary,
+                    suppressed_cells=flagged_n,
+                    suppressed_unimputed=unimputed,
+                )
             return ValidationItem(
                 str(path),
                 kind,
                 True,
-                f"InventoryParser OK (India EB-1 total={stats.get('total', '?')})",
+                f"InventoryParser OK ({summary})",
+                detail=summary,
+                suppressed_cells=flagged_n,
+                suppressed_unimputed=unimputed,
             )
 
         if kind == "pipeline":
@@ -363,7 +446,16 @@ def validate_downloaded_files(
 
 def summarize_validation(report: ValidationReport) -> str:
     lines = ["=== Validation Summary ===", f"overall_ok={report.ok}"]
+    inventoried = [i for i in report.items if i.suppressed_cells is not None]
+    if inventoried:
+        lines.append(
+            "suppressed_cells="
+            + str(sum(i.suppressed_cells or 0 for i in inventoried))
+        )
     for i in report.items:
         tag = "OK" if i.ok else "FAIL"
-        lines.append(f"  [{tag}] ({i.kind}) {Path(i.path).name}: {i.message}")
+        extra = ""
+        if i.suppressed_cells is not None:
+            extra = f" [suppressed_cells={i.suppressed_cells}]"
+        lines.append(f"  [{tag}] ({i.kind}) {Path(i.path).name}: {i.message}{extra}")
     return "\n".join(lines)
