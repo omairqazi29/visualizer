@@ -3,6 +3,8 @@
 # Visa Bulletin is excluded from `all` — use data-scan-visa-bulletin.yml.
 #
 # Permissions: contents:write + pull-requests:write + actions:write
+# pull-requests:write includes pull-requests:read, required to list open
+# chore/data-* PRs before proposing files that are already in review.
 # actions:write is required to dispatch ci.yml after a PR is opened.
 # PRs are created with GITHUB_TOKEN (no GH_TOKEN secret). A pull_request run
 # from that token waits for "Approve workflows to run", and a push run does

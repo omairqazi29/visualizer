@@ -365,7 +365,9 @@ def main(argv: list | None = None) -> int:
         if pr_result.committed_files:
             print(f"  files={pr_result.committed_files}")
         payload["pr"] = pr_result.to_dict()
-        if not pr_result.success and not args.dry_run:
+        if pr_result.success and "already proposed in #" in (pr_result.message or ""):
+            print(pr_result.message)
+        elif not pr_result.success and not args.dry_run:
             if "nothing staged" in (pr_result.message or ""):
                 print("No new data to PR (this is OK if all sources are up to date).")
             else:
