@@ -403,6 +403,8 @@ class PredictResponse(BaseModel):
     pipeline_anchor_dof: str | None = None
     pipeline_window_months: int = 0
     pipeline_overlap_removed: int = 0
+    pipeline_as_of: str | None = None
+    scenario: str = "base"
     # DOF is derived (clearance date minus the observed DOF-over-FAD lead), not
     # independently modeled. These expose how wide that really is.
     dof_estimate_earliest: str | None = None
@@ -545,15 +547,22 @@ async def predict_pd(
         description="Apply real 2025-2026 restrictions: 39-country Proclamation ban 10949/10998 (India excluded; ignored if apply_freeze=true)",
     ),
     net_pipeline_overlap: bool = Query(
-        False,
+        True,
         description=(
             "Remove the I-485 'Awaiting Availability' population from the I-140 "
             "pipeline before counting it as backlog. USCIS's 'Approved Petitions "
             "Awaiting Visa Availability' report is defined against the Final Action "
             "Dates chart and does not exclude people who already filed an I-485 off "
-            "the Dates for Filing chart, so those people plausibly appear in both "
-            "the inventory and the pipeline. Off by default: the overlap is inferred "
-            "from the report's definition, not stated by USCIS."
+            "the Dates for Filing chart, so those people appear in both the "
+            "inventory and the pipeline. On by default."
+        ),
+    ),
+    scenario: str = Query(
+        "base",
+        description=(
+            "India EB-1 supply scenario: base (data-driven default), "
+            "conservative_low (7000/yr), conservative_high (8500/yr), "
+            "or upside (13800/yr)."
         ),
     ),
 ):
@@ -564,6 +573,12 @@ async def predict_pd(
             raise HTTPException(
                 status_code=422, detail="priority_date must be in YYYY-MM-DD format"
             )
+
+        scenario_key = (scenario or "base").strip().lower()
+        try:
+            SupplyCalculator.scenario_india_eb1_supply(scenario_key, 0)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
 
         # Demand side via auto-discovery (supports new USCIS files without code change)
         inv_parser = InventoryParser.latest()
@@ -606,11 +621,17 @@ async def predict_pd(
                 pipeline_effective = pipe_total
 
         dof_anchor = _current_dof_anchor()
+        pipeline_as_of = pipe_parser.get_as_of_date()
+        pipeline_as_of_str = (
+            pipeline_as_of.strftime("%Y-%m-%d") if pipeline_as_of is not None else None
+        )
         if dof_anchor is not None:
             pipeline_anchor_dof = dof_anchor.strftime("%Y-%m-%d")
-            today = datetime.today()
+            # Anchor the window to the I-140 report as-of date, not today,
+            # so the predict does not drift as the calendar moves.
+            window_end = pipeline_as_of if pipeline_as_of is not None else datetime.today()
             pipeline_window_months = max(
-                1, _month_delta(dof_anchor, today)
+                1, _month_delta(dof_anchor, window_end)
             )
             months_into_pipeline = _month_delta(dof_anchor, pd_dt)
         else:
@@ -641,9 +662,23 @@ async def predict_pd(
         fy_supply = calc.get_supply_by_fy(
             apply_freeze=apply_freeze, apply_real_restrictions=apply_real_restrictions
         )
+        breakdown = calc.get_supply_breakdown(
+            apply_freeze=apply_freeze, apply_real_restrictions=apply_real_restrictions
+        )
+        base_supply = (
+            fy_supply[max(fy_supply)] if fy_supply else breakdown.india_eb1_supply
+        )
+        india_eb1_supply = SupplyCalculator.scenario_india_eb1_supply(
+            scenario_key, base_supply
+        )
+        if scenario_key != "base":
+            fy_supply = {
+                fy: (india_eb1_supply if fy >= 2026 else supply)
+                for fy, supply in fy_supply.items()
+            }
+            fy_supply[max(2026, max(fy_supply) if fy_supply else 2026)] = india_eb1_supply
 
         modeler = DemandModeler(total_queue, monthly_distribution=monthly_dist, fy_supply=fy_supply)
-        india_eb1_supply = modeler.default_supply
         score = modeler.calculate_confidence_score(
             pd_dt, backlog_ahead=backlog_ahead, target_fy=2027
         )
@@ -711,6 +746,8 @@ async def predict_pd(
             pipeline_anchor_dof=pipeline_anchor_dof,
             pipeline_window_months=int(pipeline_window_months),
             pipeline_overlap_removed=int(pipeline_overlap_removed),
+            pipeline_as_of=pipeline_as_of_str,
+            scenario=scenario_key,
             dof_estimate_earliest=dof_earliest_str,
             dof_estimate_latest=dof_latest_str,
             dof_estimate_spread_months=float(dof_spread_months),
@@ -1410,7 +1447,7 @@ async def get_methodology():
                 "policy": "Presidential Proclamations 10949/10998",
                 "description": "Suspend immigrant visa entry for 39 countries (security/vetting)",
                 "status": "In effect",
-                "model_impact": "The entire ACTUAL_RESTRICTED_COUNTRIES set (39 total) since the IV pause was vacated. Zeroes consular IV usage from listed countries to compute spillover savings from DOS data.",
+                "model_impact": "The entire ACTUAL_RESTRICTED_COUNTRIES set (39 total) since the IV pause was vacated. Current-policy India EB-1 uses the DOS FY2026 EB limit of 186,317, which already reflects unused family numbers; restriction savings are reported but not added again on top of that pool.",
             },
             {
                 "policy": "DOS 75-Country IV Pause (Public Charge)",

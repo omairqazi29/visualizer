@@ -8,10 +8,13 @@ Key design decisions:
   - EB4/5 allocation uses the AUGMENTED pool (base + FB spillover), not just
     the base 140k. Per INA 203(b), each category gets its % of "worldwide level"
     which includes FB spillover per INA 201(d).
-  - India does NOT get 100% of total EB-1. India EB-1 is computed by subtracting
-    data-driven non-India demand from total EB-1 supply. Non-India demand is
-    derived from DHS Yearbook data (dhs_eb_category_usage.csv) and live USCIS
-    I-485 inventory data.
+  - India does NOT get 100% of total EB-1. Current-policy India EB-1 is the
+    FY2024 actual plus India's I-485 share of additional worldwide EB-1 above
+    FY2024 DHS usage. Non-India demand is the DHS FY2023-2024 annual flow
+    average from dhs_eb_category_usage.csv, not the I-485 pending stock.
+  - Current-policy EB pool is the DOS FY2026 worldwide EB limit (186,317).
+    Proclamation FB savings are already inside that published limit and are
+    not added again on top of FY2025 unused-FB spillover.
   - EB-4/5 spillover uses TOTAL usage (consular + AOS) from DHS Yearbook, not
     DOS consular-only data. AOS is unaffected by travel bans (Dorcas ruling
     vacated USCIS adjudicative hold). Only consular savings from restricted
@@ -48,6 +51,8 @@ from ..constants import (
     EB45_STATUTORY_SHARE,
     ACTUAL_RESTRICTED_COUNTRIES,
     DEFAULT_INDIA_EB1_SUPPLY,
+    DOS_FY2026_EB_ANNUAL_LIMIT,
+    INDIA_EB1_SUPPLY_SCENARIOS,
     INDIA_OVERSUBSCRIBED_SHARE,
     EB45_CATEGORIES,
     EB45_NON_SIV_CATEGORIES,
@@ -216,10 +221,9 @@ class SupplyCalculator:
 
         Uses the USCIS EB I-485 inventory to get India and China EB-1 pending
         counts (with dependents). India's share = India / (India + China).
-        Falls back to the hardcoded INDIA_OVERSUBSCRIBED_SHARE if data unavailable.
-
-        NOTE: This is now informational only. The supply model uses
-        non-India demand subtraction (from DHS Yearbook) instead.
+        Falls back to INDIA_OVERSUBSCRIBED_SHARE only if inventory is unavailable.
+        Current-policy India EB-1 applies this share to additional worldwide
+        EB-1 above FY2024 DHS usage.
         """
         try:
             inv = InventoryParser.latest()
@@ -261,28 +265,46 @@ class SupplyCalculator:
     def _get_non_india_eb1_demand() -> int:
         """Data-driven non-India EB-1 annual demand.
 
-        Primary: live USCIS I-485 inventory (non-India EB-1 pending = their
-        annual throughput proxy, since ROW is Current and processes quickly).
-        Fallback: DHS Yearbook average of baseline FYs (2023-2024).
+        Primary: DHS Yearbook FY2023-2024 annual non-India EB-1 flow average
+        (worldwide EB-1 usage minus India EB-1 historical issuances).
+        I-485 pending stock is a queue snapshot, not an annual flow, so it is
+        not used here. Last-resort fallback only if the DHS CSV is missing.
         """
-        # Try live inventory data first — reflects current conditions
-        try:
-            inv = InventoryParser.latest()
-            backlogs = inv.get_all_eb1_backlogs()
-            non_india = sum(
-                v for k, v in backlogs.items() if k != "India"
-            )
-            if non_india > 0:
-                return non_india
-        except Exception:
-            pass
-
-        # Fallback: DHS Yearbook (avg of most recent baseline FYs)
         historical = _compute_non_india_eb1_demand()
-        recent = {k: v for k, v in historical.items() if k >= 2023}
+        recent = {k: v for k, v in historical.items() if k in (2023, 2024)}
         if recent:
             return int(sum(recent.values()) / len(recent))
-        return 40_510  # last-resort fallback
+        return 40_510  # last-resort fallback if DHS CSV is missing
+
+    @staticmethod
+    def fy2024_worldwide_eb1() -> int | None:
+        """FY2024 worldwide EB-1 usage from DHS Yearbook CSV."""
+        return _get_dhs_eb1_worldwide().get(2024)
+
+    @classmethod
+    def compute_base_india_eb1_supply(cls, total_eb1: int) -> int:
+        """Current-policy India EB-1: FY2024 actual + India share of extra EB-1.
+
+        India share is India/(India+China) from the live I-485 inventory.
+        Extra EB-1 is worldwide EB-1 supply above FY2024 DHS usage.
+        """
+        india_baseline = DEFAULT_INDIA_EB1_SUPPLY
+        fy2024_ww = cls.fy2024_worldwide_eb1()
+        if not fy2024_ww:
+            return india_baseline
+        additional = max(0, total_eb1 - fy2024_ww)
+        india_share = cls.compute_india_share()
+        return max(india_baseline, int(india_baseline + india_share * additional))
+
+    @staticmethod
+    def scenario_india_eb1_supply(scenario: str, base_supply: int) -> int:
+        """Resolve a named supply scenario. Unknown names raise ValueError."""
+        key = (scenario or "base").strip().lower()
+        if key not in INDIA_EB1_SUPPLY_SCENARIOS:
+            allowed = ", ".join(INDIA_EB1_SUPPLY_SCENARIOS)
+            raise ValueError(f"scenario must be one of: {allowed}")
+        override = INDIA_EB1_SUPPLY_SCENARIOS[key]
+        return base_supply if override is None else int(override)
 
     def get_supply_breakdown(self, apply_freeze: bool = False, apply_real_restrictions: bool = False) -> SupplyBreakdown:
         """Compute the full INA cascade: Total EB → EB-1 → India EB-1.
@@ -290,8 +312,8 @@ class SupplyCalculator:
         Uses the AUGMENTED pool (base + FB spillover) for all category
         allocations per INA 203(b). EB4/5 spillover is the DELTA between
         restricted and baseline scenarios, not the raw savings amount.
-        India gets INDIA_OVERSUBSCRIBED_SHARE (80%) of additional EB-1,
-        not 100% — China is also oversubscribed.
+        Current-policy India EB-1 uses the live I-485 India/(India+China)
+        share of additional EB-1 above FY2024 worldwide usage.
 
         apply_real_restrictions: 39-country real policy (Proclamations 10949/10998).
             The 75-country DOS IV pause was vacated Aug 21, 2026 (CLINIC v. Rubio).
@@ -381,28 +403,40 @@ class SupplyCalculator:
         total_eb1_base = eb1_from_pool_base + eb45_spill_base
 
         # --- CURRENT cascade (with restrictions if active) ---
-        # FB spillover grows because restricted countries' FB usage is zeroed
-        fb_spill_current = fb_spill_base + fb_savings
-        pool_current = eb_base + fb_spill_current
-        eb1_from_pool = int(pool_current * EB1_STATUTORY_SHARE)
-        # EB-4/5: restrictions only block CONSULAR; AOS continues unaffected.
-        # Effective usage = AOS (unchanged) + remaining consular after savings.
-        eb45_alloc = int(pool_current * EB45_STATUTORY_SHARE)
-        eb45_consular_effective = max(0, eb45_consular - eb45_savings)
-        eb45_total_effective = eb45_aos + eb45_consular_effective
-        eb45_spillover = max(0, eb45_alloc - eb45_total_effective)
-        total_eb1 = eb1_from_pool + eb45_spillover
+        if apply_real_restrictions and not apply_freeze:
+            # DOS FY2026 EB limit already includes unused FB numbers and
+            # Proclamation effects. Adding FY2025 unused FB plus restriction
+            # savings on top would double-count those visas.
+            pool_current = DOS_FY2026_EB_ANNUAL_LIMIT
+            fb_spill_current = max(0, pool_current - eb_base)
+            eb1_from_pool = int(pool_current * EB1_STATUTORY_SHARE)
+            eb45_alloc = int(pool_current * EB45_STATUTORY_SHARE)
+            eb45_spillover = max(0, eb45_alloc - eb45_total_baseline)
+            total_eb1 = eb1_from_pool + eb45_spillover
+        else:
+            # Baseline, or hypothetical freeze: FB spillover grows when
+            # restricted countries' FB usage is zeroed.
+            fb_spill_current = fb_spill_base + fb_savings
+            pool_current = eb_base + fb_spill_current
+            eb1_from_pool = int(pool_current * EB1_STATUTORY_SHARE)
+            # EB-4/5: restrictions only block CONSULAR; AOS continues unaffected.
+            # Effective usage = AOS (unchanged) + remaining consular after savings.
+            eb45_alloc = int(pool_current * EB45_STATUTORY_SHARE)
+            eb45_consular_effective = max(0, eb45_consular - eb45_savings)
+            eb45_total_effective = eb45_aos + eb45_consular_effective
+            eb45_spillover = max(0, eb45_alloc - eb45_total_effective)
+            total_eb1 = eb1_from_pool + eb45_spillover
 
         # --- India EB-1 ---
         india_baseline = DEFAULT_INDIA_EB1_SUPPLY  # 6,952 (FY2024 comprehensive)
-        india_share = self.compute_india_share()  # informational
+        india_share = self.compute_india_share()
         non_india_demand = self._get_non_india_eb1_demand()
 
-        if restricted:
-            # Data-driven: India = total EB-1 − non-India demand.
-            # Non-India demand from DHS Yearbook (stable ~40k in FY2023-2024).
-            # eb1_savings reduce non-India demand (restricted countries' consular
-            # EB-1 usage is zeroed, freeing those numbers).
+        if apply_real_restrictions and not apply_freeze:
+            india_eb1 = self.compute_base_india_eb1_supply(total_eb1)
+        elif restricted:
+            # Hypothetical freeze still uses demand subtraction on the
+            # freeze-augmented pool.
             non_india_effective = non_india_demand - eb1_savings
             india_eb1 = max(india_baseline, total_eb1 - non_india_effective)
         else:
@@ -514,7 +548,28 @@ class SupplyCalculator:
             eb45_spill_base = max(0, eb45_alloc_base - eb45_total_baseline)
             total_eb1_base = eb1_base + eb45_spill_base
 
-            if restricted:
+            if apply_real_restrictions and not apply_freeze:
+                # FY2026+ uses the published DOS EB limit. Assumption: that
+                # 186,317 pool persists into future fiscal years until DOS
+                # publishes a successor limit.
+                if fy >= 2026:
+                    pool = DOS_FY2026_EB_ANNUAL_LIMIT
+                    eb1_from_pool = int(pool * EB1_STATUTORY_SHARE)
+                    eb45_alloc = int(pool * EB45_STATUTORY_SHARE)
+                    eb45_spill = max(0, eb45_alloc - eb45_total_baseline)
+                    total_eb1 = eb1_from_pool + eb45_spill
+                    india_eb1 = self.compute_base_india_eb1_supply(total_eb1)
+                else:
+                    # FY2025 DOS usage already includes part-year Proclamation
+                    # effects. Do not add a full year of restriction savings
+                    # on top of that observed unused-FB spillover.
+                    pool = pool_base
+                    eb1_from_pool = int(pool * EB1_STATUTORY_SHARE)
+                    eb45_alloc = int(pool * EB45_STATUTORY_SHARE)
+                    eb45_spill = max(0, eb45_alloc - eb45_total_baseline)
+                    total_eb1 = eb1_from_pool + eb45_spill
+                    india_eb1 = self.compute_base_india_eb1_supply(total_eb1)
+            elif restricted:
                 fb_sav = fy_fb_savings.get(fy, 0)
                 eb1_sav = fy_eb1_savings.get(fy, 0)
                 eb45_sav = fy_eb45_savings.get(fy, 0)
@@ -527,13 +582,22 @@ class SupplyCalculator:
                 eb45_effective = eb45_aos + max(0, eb45_consular - eb45_sav)
                 eb45_spill = max(0, eb45_alloc - eb45_effective)
                 total_eb1 = eb1_from_pool + eb45_spill
-                # India = total − non-India demand (data-driven subtraction)
                 non_india_eff = non_india_demand - eb1_sav
                 india_eb1 = max(india_baseline, total_eb1 - non_india_eff)
             else:
                 india_eb1 = india_baseline
 
             result[fy] = india_eb1
+
+        # Current-policy future years use the FY2026 DOS EB limit even when
+        # FY2026 DOS monthly files are still incomplete.
+        if apply_real_restrictions and not apply_freeze:
+            pool = DOS_FY2026_EB_ANNUAL_LIMIT
+            eb1_from_pool = int(pool * EB1_STATUTORY_SHARE)
+            eb45_alloc = int(pool * EB45_STATUTORY_SHARE)
+            eb45_spill = max(0, eb45_alloc - eb45_total_baseline)
+            total_eb1 = eb1_from_pool + eb45_spill
+            result[2026] = self.compute_base_india_eb1_supply(total_eb1)
 
         # Include known historical FYs not in DOS data
         for fy, supply in INDIA_EB1_HISTORICAL.items():

@@ -66,6 +66,7 @@ class DemandModeler:
         trajectory = [{"date": start_date.strftime("%Y-%m-%d"), "backlog": int(current_backlog)}]
         
         current_date = start_date
+        clearance_date = start_date
         max_months = 600  # 50 years safety cap
         months_passed = 0
 
@@ -95,6 +96,10 @@ class DemandModeler:
             
             if current_backlog <= 0.001:
                 current_backlog = 0
+                # Clearance is the month in which the backlog reached zero.
+                # Advancing the cursor first and then returning it reported
+                # the following month (a +1 month off-by-one).
+                clearance_date = current_date
             
             # Move to next month for the next iteration
             if current_date.month == 12:
@@ -108,8 +113,11 @@ class DemandModeler:
             })
             months_passed += 1
 
+        if current_backlog > 0:
+            clearance_date = current_date
+
         return {
-            "clearance_date": current_date,
+            "clearance_date": clearance_date,
             "trajectory": trajectory,
             "months_to_clear": months_passed
         }
