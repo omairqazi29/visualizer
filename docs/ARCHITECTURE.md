@@ -32,7 +32,7 @@ pipeline — no hardcoded supply numbers; files drop into `data/` and are picked
 |---|---|
 | Source registry (DOS/USCIS/DHS/DOL + disabled stubs) | `src/ingestion/registry.py` |
 | Scan / fetch / validate / security | `src/ingestion/scanner.py`, `fetcher.py`, `validator.py`, `security.py`, `http_client.py` |
-| PR helper (`chore/data-*` + `gh pr create`) | `src/ingestion/pr_helper.py` |
+| PR helper (`chore/data-*` + `gh pr create`; skips files already on an open data PR) | `src/ingestion/pr_helper.py` |
 | CLI | `python -m src.scripts.scan_and_pr` (`--scan` / `--fetch` / `--validate` / `--pr` / `--dry-run`) |
 | Manual validate + automation pointer | `python -m src.scripts.update_data` |
 | Scheduled workflows | `.github/workflows/data-scan.yml` (excludes `visa_bulletin`), `data-scan-visa-bulletin.yml` |

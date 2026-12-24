@@ -16,6 +16,7 @@ on:
 
 permissions:
   contents: write
+  # write includes pull-requests:read, used to skip files already on an open data PR
   pull-requests: write
   # Dispatch ci.yml on the PR head. GITHUB_TOKEN pull_request runs wait for
   # approval and push runs do not start; workflow_dispatch does. scan_and_pr is unchanged.

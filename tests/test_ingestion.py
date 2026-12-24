@@ -478,9 +478,10 @@ def test_paths_from_fetch_results(tmp_path, monkeypatch):
     assert paths[0].startswith("data/")
 
 
-def test_create_data_pr_dry_run():
+def test_create_data_pr_dry_run(monkeypatch):
     from src.ingestion.pr_helper import create_data_pr
 
+    monkeypatch.setattr("src.ingestion.pr_helper.list_open_data_prs", lambda: [])
     r = create_data_pr(
         files=["data/DOS/x.xlsx"],
         source_ids=["dos_iv_fsc"],
@@ -1073,6 +1074,7 @@ def test_create_data_pr_git_unavailable(monkeypatch):
     from src.ingestion.pr_helper import create_data_pr
 
     monkeypatch.setattr("src.ingestion.pr_helper._git_available", lambda: False)
+    monkeypatch.setattr("src.ingestion.pr_helper.list_open_data_prs", lambda: [])
     r = create_data_pr(files=["data/DOS/x.xlsx"], source_ids=["dos_iv_fsc"], dry_run=False)
     assert r.success is False
     assert "git not available" in r.message
@@ -1095,6 +1097,7 @@ def test_create_data_pr_nothing_staged(monkeypatch):
 
     monkeypatch.setattr("src.ingestion.pr_helper._git_available", lambda: True)
     monkeypatch.setattr("src.ingestion.pr_helper._run", fake_run)
+    monkeypatch.setattr("src.ingestion.pr_helper.list_open_data_prs", lambda: [])
     r = create_data_pr(
         files=["data/DOS/x.xlsx"],
         source_ids=["dos_iv_fsc"],
@@ -1132,6 +1135,7 @@ def test_create_data_pr_success_with_mocks(monkeypatch):
     monkeypatch.setattr("src.ingestion.pr_helper._gh_available", lambda: True)
     monkeypatch.setattr("src.ingestion.pr_helper._run", fake_run)
     monkeypatch.setattr("src.ingestion.pr_helper.filter_paths_for_pr", lambda files: list(files))
+    monkeypatch.setattr("src.ingestion.pr_helper.list_open_data_prs", lambda: [])
 
     r = create_data_pr(
         files=["data/DOS/x.xlsx"],
@@ -1169,6 +1173,7 @@ def test_create_data_pr_gh_missing_still_success(monkeypatch):
     monkeypatch.setattr("src.ingestion.pr_helper._gh_available", lambda: False)
     monkeypatch.setattr("src.ingestion.pr_helper._run", fake_run)
     monkeypatch.setattr("src.ingestion.pr_helper.filter_paths_for_pr", lambda files: list(files))
+    monkeypatch.setattr("src.ingestion.pr_helper.list_open_data_prs", lambda: [])
 
     r = create_data_pr(
         files=["data/DOS/x.xlsx"],
@@ -1446,3 +1451,221 @@ def test_uscis_monthly_report_name_maps_to_parser_filename():
     src = SOURCE_REGISTRY["uscis_i485_monthly_csv"]
     assert src.enabled
     assert src.normalize_fn is _normalize_uscis_monthly_report_name
+
+
+# ── Open data-PR duplicate filter ───────────────────────────────────────────
+
+
+_OPEN_DATA_PR = {
+    "number": 48,
+    "headRefName": "chore/data-all-2026-12-24-111",
+    "files": ["data/USCIS_I485/monthly_november_2026.csv"],
+}
+
+
+def _mock_git_pr_success(monkeypatch, captured=None):
+    from subprocess import CompletedProcess
+
+    captured = captured if captured is not None else {}
+
+    def fake_run(cmd, **kwargs):
+        captured.setdefault("cmds", []).append(list(cmd))
+        if cmd[:2] == ["git", "rev-parse"] and "abbrev-ref" in cmd:
+            return CompletedProcess(cmd, 0, stdout="master\n", stderr="")
+        if cmd[:2] == ["git", "rev-parse"]:
+            return CompletedProcess(cmd, 0, stdout="abc123\n", stderr="")
+        if cmd[:2] == ["git", "checkout"]:
+            captured["checked_out"] = True
+            return CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[:2] == ["git", "add"]:
+            return CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[:3] == ["git", "diff", "--cached"]:
+            staged = captured.get("staged", "data/USCIS_I485/monthly_november_2026.csv\n")
+            return CompletedProcess(cmd, 0, stdout=staged, stderr="")
+        if cmd[:2] == ["git", "commit"]:
+            captured["commit"] = list(cmd)
+            return CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[:2] == ["git", "push"]:
+            return CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[:3] == ["gh", "pr", "create"]:
+            captured["pr_create"] = list(cmd)
+            return CompletedProcess(cmd, 0, stdout="https://github.com/x/y/pull/99\n", stderr="")
+        return CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("src.ingestion.pr_helper._git_available", lambda: True)
+    monkeypatch.setattr("src.ingestion.pr_helper._gh_available", lambda: True)
+    monkeypatch.setattr("src.ingestion.pr_helper._run", fake_run)
+    monkeypatch.setattr("src.ingestion.pr_helper.filter_paths_for_pr", lambda files: list(files))
+    return captured
+
+
+def test_open_data_pr_duplicate_skipped(monkeypatch):
+    """Identical blob SHA on an open chore/data-* PR drops the candidate."""
+    from src.ingestion.pr_helper import create_data_pr
+
+    captured = _mock_git_pr_success(monkeypatch)
+    monkeypatch.setattr(
+        "src.ingestion.pr_helper.list_open_data_prs",
+        lambda: [_OPEN_DATA_PR],
+    )
+    monkeypatch.setattr("src.ingestion.pr_helper.local_blob_sha", lambda path: "aaa111")
+    monkeypatch.setattr(
+        "src.ingestion.pr_helper.pr_head_blob_sha",
+        lambda head, path, repo=None: "aaa111",
+    )
+
+    r = create_data_pr(
+        files=["data/USCIS_I485/monthly_november_2026.csv"],
+        source_ids=["uscis_i485_monthly_csv"],
+        dry_run=False,
+        restore_branch=False,
+    )
+    assert r.success is True
+    assert r.message == "already proposed in #48"
+    assert r.committed_files == []
+    assert captured.get("checked_out") is not True
+    assert "pr_create" not in captured
+
+
+def test_open_data_pr_changed_content_kept(monkeypatch):
+    """Same path on an open data PR with a different blob SHA is kept and noted."""
+    from src.ingestion.pr_helper import create_data_pr
+
+    captured = _mock_git_pr_success(monkeypatch)
+    monkeypatch.setattr(
+        "src.ingestion.pr_helper.list_open_data_prs",
+        lambda: [_OPEN_DATA_PR],
+    )
+    monkeypatch.setattr("src.ingestion.pr_helper.local_blob_sha", lambda path: "bbb222")
+    monkeypatch.setattr(
+        "src.ingestion.pr_helper.pr_head_blob_sha",
+        lambda head, path, repo=None: "aaa111",
+    )
+
+    r = create_data_pr(
+        files=["data/USCIS_I485/monthly_november_2026.csv"],
+        source_ids=["uscis_i485_monthly_csv"],
+        dry_run=False,
+        base_branch="master",
+        restore_branch=False,
+    )
+    assert r.success is True
+    assert r.pr_url.endswith("/pull/99")
+    assert captured.get("checked_out") is True
+    body = ""
+    pr_cmd = captured.get("pr_create") or []
+    if "--body" in pr_cmd:
+        body = pr_cmd[pr_cmd.index("--body") + 1]
+    assert "supersedes #48" in body
+    assert "monthly_november_2026.csv" in body
+
+
+def test_open_data_pr_no_gh_fail_open(monkeypatch, capsys):
+    """If the open-PR lookup cannot run, warn and proceed as before."""
+    from src.ingestion.pr_helper import create_data_pr
+
+    captured = _mock_git_pr_success(monkeypatch)
+    monkeypatch.setattr("src.ingestion.pr_helper.list_open_data_prs", lambda: None)
+
+    r = create_data_pr(
+        files=["data/USCIS_I485/monthly_november_2026.csv"],
+        source_ids=["uscis_i485_monthly_csv"],
+        dry_run=False,
+        base_branch="master",
+        restore_branch=False,
+    )
+    err = capsys.readouterr().err
+    assert "gh/API unavailable" in err
+    assert r.success is True
+    assert captured.get("checked_out") is True
+    assert r.pr_url.endswith("/pull/99")
+
+
+def test_open_data_pr_all_duplicates_noop(monkeypatch):
+    """When every candidate is already proposed, do not create a branch or PR."""
+    from src.ingestion.pr_helper import create_data_pr
+
+    captured = _mock_git_pr_success(
+        monkeypatch,
+        captured={"staged": "data/USCIS_I485/monthly_november_2026.csv\ndata/DOS/x.xlsx\n"},
+    )
+    monkeypatch.setattr(
+        "src.ingestion.pr_helper.list_open_data_prs",
+        lambda: [
+            {
+                "number": 47,
+                "headRefName": "chore/data-uscis-2026-12-20-1",
+                "files": ["data/USCIS_I485/monthly_november_2026.csv"],
+            },
+            {
+                "number": 48,
+                "headRefName": "chore/data-all-2026-12-24-111",
+                "files": ["data/DOS/x.xlsx"],
+            },
+        ],
+    )
+    monkeypatch.setattr("src.ingestion.pr_helper.local_blob_sha", lambda path: "same")
+    monkeypatch.setattr(
+        "src.ingestion.pr_helper.pr_head_blob_sha",
+        lambda head, path, repo=None: "same",
+    )
+
+    r = create_data_pr(
+        files=[
+            "data/USCIS_I485/monthly_november_2026.csv",
+            "data/DOS/x.xlsx",
+        ],
+        source_ids=["all"],
+        dry_run=False,
+        restore_branch=False,
+    )
+    assert r.success is True
+    assert r.message == "already proposed in #47, #48"
+    assert r.committed_files == []
+    assert captured.get("checked_out") is not True
+    assert "pr_create" not in captured
+
+
+def test_cli_already_proposed_exits_zero(monkeypatch, capsys):
+    from src.scripts import scan_and_pr as cli
+    from src.ingestion.fetcher import FetchResult
+    from src.ingestion.pr_helper import PRResult
+    from src.ingestion.scanner import ScanResult as SR
+
+    sr = SR(source_id="uscis_i485_monthly_csv", scan_url="http://x", page_fetched=True)
+    cand = RemoteCandidate(
+        source_id="uscis_i485_monthly_csv",
+        agency="USCIS",
+        url="http://x/monthly.csv",
+        filename="monthly_november_2026.csv",
+        status="new",
+        content_type="file",
+        target_path=Path("data/USCIS_I485/monthly_november_2026.csv"),
+    )
+    sr.candidates.append(cand)
+    fr = FetchResult(
+        candidate=cand,
+        success=True,
+        path=Path("data/USCIS_I485/monthly_november_2026.csv"),
+        bytes_written=10,
+    )
+    monkeypatch.setattr(cli, "scan_sources", lambda *a, **k: [sr])
+    monkeypatch.setattr(cli, "fetch_from_scan_results", lambda *a, **k: [fr])
+    monkeypatch.setattr(
+        cli,
+        "paths_from_fetch_results",
+        lambda *a, **k: ["data/USCIS_I485/monthly_november_2026.csv"],
+    )
+    monkeypatch.setattr(
+        cli,
+        "create_data_pr",
+        lambda **k: PRResult(
+            success=True,
+            branch="chore/data-uscis-2026-12-24-1",
+            message="already proposed in #48",
+        ),
+    )
+    rc = cli.main(["--scan", "--fetch", "--pr", "--source", "uscis_i485_monthly_csv"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "already proposed in #48" in out
