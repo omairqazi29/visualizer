@@ -1669,3 +1669,119 @@ def test_cli_already_proposed_exits_zero(monkeypatch, capsys):
     assert rc == 0
     out = capsys.readouterr().out
     assert "already proposed in #48" in out
+
+
+def test_scan_pr_path_twice_opens_one_pr(monkeypatch, capsys):
+    """Two scan/PR runs against the same file must open exactly one PR.
+
+    First run: no open data PR, so git/gh create one. Second run: the open-PR
+    lookup returns that PR with the same blob SHA, so the CLI exits 0 with
+    'already proposed in #N' and does not call gh pr create again.
+    """
+    import json
+    from subprocess import CompletedProcess
+
+    from src.ingestion.fetcher import FetchResult
+    from src.ingestion.scanner import ScanResult as SR
+    from src.scripts import scan_and_pr as cli
+
+    candidate_path = "data/USCIS_I485/monthly_november_2026.csv"
+    blob_sha = "cafef00ddeadbeefcafef00ddeadbeefcafef00d"
+    created_pr = {
+        "number": 51,
+        "headRefName": "chore/data-uscis_i485_monthly_csv-twice",
+        "url": "https://github.com/omairqazi29/visualizer/pull/51",
+    }
+    state = {"open_prs": [], "pr_create_calls": 0}
+
+    sr = SR(source_id="uscis_i485_monthly_csv", scan_url="http://x", page_fetched=True)
+    cand = RemoteCandidate(
+        source_id="uscis_i485_monthly_csv",
+        agency="USCIS",
+        url="http://x/monthly.csv",
+        filename="monthly_november_2026.csv",
+        status="new",
+        content_type="file",
+        target_path=Path(candidate_path),
+    )
+    sr.candidates.append(cand)
+    fr = FetchResult(
+        candidate=cand,
+        success=True,
+        path=Path(candidate_path),
+        bytes_written=10,
+    )
+
+    def fake_run(cmd, **kwargs):
+        if cmd[:2] == ["gh", "--version"] or cmd[:2] == ["git", "--version"]:
+            return CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+        if cmd[:3] == ["gh", "repo", "view"]:
+            return CompletedProcess(cmd, 0, stdout="omairqazi29/visualizer\n", stderr="")
+        if cmd[:3] == ["gh", "pr", "list"]:
+            payload = [
+                {
+                    "number": pr["number"],
+                    "headRefName": pr["headRefName"],
+                    "files": [
+                        {
+                            "path": candidate_path,
+                            "additions": 1,
+                            "deletions": 0,
+                            "changeType": "ADDED",
+                        }
+                    ],
+                }
+                for pr in state["open_prs"]
+            ]
+            return CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+        if cmd[:2] == ["git", "hash-object"]:
+            return CompletedProcess(cmd, 0, stdout=f"{blob_sha}\n", stderr="")
+        if cmd[:2] == ["gh", "api"]:
+            return CompletedProcess(cmd, 0, stdout=f"{blob_sha}\n", stderr="")
+        if cmd[:2] == ["git", "rev-parse"] and "abbrev-ref" in cmd:
+            return CompletedProcess(cmd, 0, stdout="master\n", stderr="")
+        if cmd[:2] == ["git", "rev-parse"]:
+            return CompletedProcess(cmd, 0, stdout="abc123\n", stderr="")
+        if cmd[:3] == ["git", "diff", "--cached"]:
+            return CompletedProcess(cmd, 0, stdout=f"{candidate_path}\n", stderr="")
+        if cmd[:3] == ["gh", "pr", "create"]:
+            state["pr_create_calls"] += 1
+            state["open_prs"] = [created_pr]
+            return CompletedProcess(cmd, 0, stdout=f"{created_pr['url']}\n", stderr="")
+        return CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(cli, "scan_sources", lambda *a, **k: [sr])
+    monkeypatch.setattr(cli, "fetch_from_scan_results", lambda *a, **k: [fr])
+    monkeypatch.setattr(cli, "paths_from_fetch_results", lambda *a, **k: [candidate_path])
+    monkeypatch.setattr(cli, "detect_default_branch", lambda *a, **k: "master")
+    monkeypatch.setattr("src.ingestion.pr_helper._git_available", lambda: True)
+    monkeypatch.setattr("src.ingestion.pr_helper._gh_available", lambda: True)
+    monkeypatch.setattr("src.ingestion.pr_helper._run", fake_run)
+    monkeypatch.setattr("src.ingestion.pr_helper.filter_paths_for_pr", lambda files: list(files))
+    monkeypatch.setattr("src.ingestion.pr_helper._repo_slug", lambda: "omairqazi29/visualizer")
+
+    argv = [
+        "--scan",
+        "--fetch",
+        "--pr",
+        "--source",
+        "uscis_i485_monthly_csv",
+        "--branch-name",
+        created_pr["headRefName"],
+        "--base-branch",
+        "master",
+    ]
+
+    rc1 = cli.main(argv)
+    out1 = capsys.readouterr().out
+    assert rc1 == 0
+    assert "PR created" in out1
+    assert created_pr["url"] in out1
+    assert state["pr_create_calls"] == 1
+    assert state["open_prs"] == [created_pr]
+
+    rc2 = cli.main(argv)
+    out2 = capsys.readouterr().out
+    assert rc2 == 0
+    assert "already proposed in #51" in out2
+    assert state["pr_create_calls"] == 1
