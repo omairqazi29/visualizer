@@ -109,18 +109,18 @@ def test_predict_pd_at_or_before_dof_has_no_pipeline_ahead(client):
 
 
 def test_predict_net_pipeline_overlap_reduces_backlog(client):
-    """Opt-in overlap netting must shrink the queue, never grow it."""
-    base = client.get("/api/predict?priority_date=2025-01-01&apply_real_restrictions=true").json()
-    netted = client.get(
-        "/api/predict?priority_date=2025-01-01&apply_real_restrictions=true&net_pipeline_overlap=true"
+    """Overlap netting is on by default and shrinks the queue versus opt-out."""
+    netted = client.get("/api/predict?priority_date=2025-01-01&apply_real_restrictions=true").json()
+    raw = client.get(
+        "/api/predict?priority_date=2025-01-01&apply_real_restrictions=true&net_pipeline_overlap=false"
     ).json()
 
-    assert base["pipeline_overlap_removed"] == 0, "must be off by default"
-    assert netted["pipeline_overlap_removed"] > 0
-    assert netted["backlog_ahead"] < base["backlog_ahead"]
-    assert netted["months_to_clear"] <= base["months_to_clear"]
+    assert netted["pipeline_overlap_removed"] > 0, "must be on by default"
+    assert raw["pipeline_overlap_removed"] == 0
+    assert netted["backlog_ahead"] < raw["backlog_ahead"]
+    assert netted["months_to_clear"] <= raw["months_to_clear"]
     # Same observed inventory either way — only the modeled pipeline changes.
-    assert netted["inventory_ahead"] == base["inventory_ahead"]
+    assert netted["inventory_ahead"] == raw["inventory_ahead"]
 
 
 def test_predict_reports_dof_range_not_just_a_point(client):

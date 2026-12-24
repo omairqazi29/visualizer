@@ -106,9 +106,10 @@ def test_supply_real_restrictions_increases_india_supply():
     assert std.eb1_savings == 0
     assert std.eb23_savings == 0
     assert std.india_eb1_supply == std.india_eb1_baseline
-    # Restrictions expand total EB pool and total EB-1
-    assert real.total_eb_pool > std.total_eb_pool
-    assert real.total_eb1 > std.total_eb1
+    # Current-policy pool is the DOS FY2026 EB limit, which already includes
+    # unused family numbers. Baseline still uses FY2025 unused-FB spillover.
+    assert real.total_eb_pool == 186_317
+    assert real.india_eb1_supply > std.india_eb1_baseline
     assert len(ACTUAL_RESTRICTED_COUNTRIES) > 0
     # Data-driven share is included and reasonable
     assert 0.5 < real.india_oversubscribed_share < 1.0
@@ -162,10 +163,10 @@ def test_supply_by_fy_returns_per_fy_dict():
     assert fy_base[2024] == 6952
     assert 5000 < fy_base[2025] < 10000
 
-    # Current policy: FY2025 higher than baseline due to restrictions. The band
-    # dropped after the 75-country DOS IV pause was vacated (Aug 21, 2026), which
-    # cut ACTUAL_RESTRICTED_COUNTRIES from 91 back to the 39 Proclamation countries.
-    assert fy_policy[2025] > 15000
+    # Current policy: FY2026 uses the DOS EB limit and the fall-across share.
+    assert 2026 in fy_policy
+    assert 11000 < fy_policy[2026] < 12500
+    assert fy_policy[2025] > fy_base[2025]
     # FY2024 should still be baseline (historical, pre-restriction)
     assert fy_policy[2024] == 6952
 
@@ -187,7 +188,7 @@ def test_predict_accuracy_for_2023_pd_uses_mountain_backlog():
 
 @pytest.mark.parametrize("pd_str, apply_real, expected_max_months", [
     ("2023-04-01", False, 40),  # std with researched supply, no inv multiplier
-    ("2023-04-01", True, 15),   # real restrictions boost shortens dramatically
+    ("2023-04-01", True, 24),   # current-policy supply is the FY2026 fall-across figure
     ("2022-01-01", True, 10),
 ])
 def test_predict_various_pds_and_flags(pd_str, apply_real, expected_max_months):
@@ -241,9 +242,13 @@ def test_partial_fiscal_year_is_excluded_from_annual_math():
     for fy in partial:
         assert fy not in complete
 
-    # Per-FY supply must never be keyed on a partial FY.
+    # Per-FY supply derived from DOS usage must never be keyed on a partial FY.
+    # FY2026+ current-policy supply uses the published DOS EB limit, so 2026
+    # may appear even while monthly FY2026 DOS files are incomplete.
     fy_supply = calc.get_supply_by_fy(apply_real_restrictions=True)
     for fy in partial:
+        if fy >= 2026:
+            continue
         assert fy not in fy_supply
 
     # And the headline breakdown must stay on a complete FY: FB spillover cannot
