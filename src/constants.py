@@ -13,6 +13,24 @@ FB_STATUTORY_LIMIT: int = 226000
 # INA 203(b) Employment-Based annual base limit
 EB_BASE_LIMIT: int = 140000
 
+# DOS FY2026 worldwide employment-based annual limit.
+# Published in the Visa Bulletin numerical limits (FB 226,000; EB 186,317;
+# per-country 28,862). Recorded in docs/POLICY_VERIFICATION.md when the
+# September 2026 Visa Bulletin was ingested. This limit already reflects
+# unused family numbers, including Proclamation effects, so restriction
+# savings must not be added on top of it.
+DOS_FY2026_EB_ANNUAL_LIMIT: int = 186_317
+
+# Named India EB-1 supply scenarios selectable on /api/predict.
+# "base" is the data-driven default from SupplyCalculator. The conservative
+# band and upside figure are explicit scenario parameters, not the default.
+INDIA_EB1_SUPPLY_SCENARIOS: dict[str, int | None] = {
+    "base": None,
+    "conservative_low": 7_000,
+    "conservative_high": 8_500,
+    "upside": 13_800,
+}
+
 # EB category statutory shares (summing to 1.0)
 EB1_STATUTORY_SHARE: float = 0.286  # 28.6% for EB-1 (priority workers)
 EB2_STATUTORY_SHARE: float = 0.286  # 28.6% for EB-2
@@ -24,8 +42,9 @@ EB5_STATUTORY_SHARE: float = 0.071  # 7.1% for EB-5
 EB45_STATUTORY_SHARE: float = 0.142
 
 # India's share of marginal EB-1 supply among oversubscribed countries.
-# Based on relative I-485 EB-1 backlogs: India ~48k vs China ~10k → ~83%.
-# Conservative default 80%. Update when new USCIS inventory data available.
+# Runtime value is India / (India + China) from the latest USCIS I-485
+# inventory (see SupplyCalculator.compute_india_share). 0.80 is the
+# last-resort fallback only when that inventory cannot be read.
 INDIA_OVERSUBSCRIBED_SHARE: float = 0.80
 
 # INA 202(a)(2) per-country cap (7% of category limit)
@@ -288,6 +307,8 @@ def get_data_driven_multipliers(csv_path: str = "data/DHS_Yearbook/dhs_table7_eb
 __all__ = [
     "FB_STATUTORY_LIMIT",
     "EB_BASE_LIMIT",
+    "DOS_FY2026_EB_ANNUAL_LIMIT",
+    "INDIA_EB1_SUPPLY_SCENARIOS",
     "EB1_STATUTORY_SHARE",
     "EB2_STATUTORY_SHARE",
     "EB3_STATUTORY_SHARE",
