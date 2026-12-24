@@ -33,9 +33,9 @@ export const getWaterfallData = (applyFreeze: boolean = false, applyRealRestrict
 export const getSupplyDemandData = (applyFreeze: boolean = false, applyRealRestrictions: boolean = false) =>
   cached(`supply-demand:${applyFreeze}:${applyRealRestrictions}`, () =>
     api.get('/supply-demand', { params: { apply_freeze: applyFreeze, apply_real_restrictions: applyRealRestrictions } }).then(res => res.data));
-export const predictPD = (priorityDate: string, applyFreeze: boolean = false, applyRealRestrictions: boolean = false, netPipelineOverlap: boolean = false) =>
-  cached(`predict:${priorityDate}:${applyFreeze}:${applyRealRestrictions}:${netPipelineOverlap}`, () =>
-    api.get('/predict', { params: { priority_date: priorityDate, apply_freeze: applyFreeze, apply_real_restrictions: applyRealRestrictions, net_pipeline_overlap: netPipelineOverlap } }).then(res => res.data));
+export const predictPD = (priorityDate: string, applyFreeze: boolean = false, applyRealRestrictions: boolean = false, netPipelineOverlap: boolean = true, scenario: string = 'base') =>
+  cached(`predict:${priorityDate}:${applyFreeze}:${applyRealRestrictions}:${netPipelineOverlap}:${scenario}`, () =>
+    api.get('/predict', { params: { priority_date: priorityDate, apply_freeze: applyFreeze, apply_real_restrictions: applyRealRestrictions, net_pipeline_overlap: netPipelineOverlap, scenario } }).then(res => res.data));
 export const getMethodology = () =>
   cached('methodology', () => api.get('/methodology').then(res => res.data));
 export const getInventoryContext = () =>
@@ -138,6 +138,8 @@ export interface PredictData {
   pipeline_anchor_dof: string | null;
   pipeline_window_months: number;
   pipeline_overlap_removed: number;
+  pipeline_as_of: string | null;
+  scenario: string;
   // The DOF date is derived from the clearance date minus the observed
   // DOF-over-FAD lead, not modeled in its own right. Prefer showing the
   // earliest/latest range over the point estimate.

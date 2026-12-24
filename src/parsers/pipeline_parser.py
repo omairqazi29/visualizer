@@ -1,7 +1,12 @@
 from .base import BaseParser
-import pandas as pd
+from datetime import datetime
+import calendar
+import re
 
-from ..data_discovery import get_latest_pipeline_path
+import pandas as pd
+from openpyxl import load_workbook
+
+from ..data_discovery import get_latest_pipeline_path, MONTHS_MAP
 from ..constants import get_data_driven_multipliers
 
 
@@ -88,7 +93,56 @@ class PipelineParser(BaseParser):
 
     def get_india_eb1_backlog(self) -> int:
         """Extracts the India EB-1 backlog from the performance data (with dependent multiplier)."""
-        return int(self._get_cell("India", _PIPELINE_COL_MAP["EB1"]) * self.DEPENDENT_MULTIPLIER)
+        if self.df is None:
+            self.load_data()
+        multiplier = _get_category_multipliers().get("EB1", self.DEPENDENT_MULTIPLIER)
+        return int(self._get_cell("India", _PIPELINE_COL_MAP["EB1"]) * multiplier)
+
+    def get_as_of_date(self) -> datetime | None:
+        """Report as-of date from the workbook header, else from the filename.
+
+        USCIS prints 'As of September 2026' on the performance report. The
+        pipeline window must use that date, not datetime.today(), so the
+        predict stays stable as the calendar moves. FY quarter filenames
+        fall back to the last day of the quarter.
+        """
+        parsed = self._parse_as_of_from_workbook()
+        if parsed is not None:
+            return parsed
+        return self._parse_as_of_from_filename()
+
+    def _parse_as_of_from_workbook(self) -> datetime | None:
+        try:
+            wb = load_workbook(self.file_path, read_only=True, data_only=True)
+            ws = wb[wb.sheetnames[0]]
+            for row in ws.iter_rows(max_row=8, max_col=1, values_only=True):
+                text = str(row[0] or "")
+                match = re.search(
+                    r"as of\s+([A-Za-z]+)\s+(\d{4})", text, flags=re.IGNORECASE
+                )
+                if not match:
+                    continue
+                month = MONTHS_MAP.get(match.group(1).upper())
+                year = int(match.group(2))
+                if month:
+                    last_day = calendar.monthrange(year, month)[1]
+                    return datetime(year, month, last_day)
+        except Exception:
+            return None
+        return None
+
+    def _parse_as_of_from_filename(self) -> datetime | None:
+        name = str(self.file_path).upper()
+        match = re.search(r"(?:FY)?(\d{4})[_-]?Q([1-4])", name)
+        if not match:
+            return None
+        fy = int(match.group(1))
+        quarter = int(match.group(2))
+        # USCIS FY quarters: Q1 Oct-Dec, Q2 Jan-Mar, Q3 Apr-Jun, Q4 Jul-Sep.
+        end_month = {1: 12, 2: 3, 3: 6, 4: 9}[quarter]
+        year = fy - 1 if quarter == 1 else fy
+        last_day = calendar.monthrange(year, end_month)[1]
+        return datetime(year, end_month, last_day)
 
     def get_all_eb_pipeline(self) -> dict[str, dict[str, int]]:
         """Return all EB category pipeline totals (with category-specific dependent multipliers).
